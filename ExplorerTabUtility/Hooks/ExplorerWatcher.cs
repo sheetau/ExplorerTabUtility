@@ -1,3 +1,4 @@
+using Microsoft.UI.Dispatching;
 using Shell32;
 using SHDocVw;
 using System;
@@ -32,13 +33,15 @@ public class ExplorerWatcher : IHook
     private readonly ConcurrentDictionary<nint, byte> _processedHWnds = new();
     private readonly DualKeyDictionary<InternetExplorer, nint?, WindowInfo> _windowEntryDict = [];
     private readonly List<WindowRecord> _closedWindows = new();
-    private readonly object _windowEntryDictLock = new(), _closedWindowsLock = new(), _processLock = new();
+    private readonly object _windowEntryDictLock = new(), _closedWindowsLock = new();
     private readonly SemaphoreSlim _toOpenWindowsLock = new(1);
     private readonly SemaphoreSlim _tabSwitchLock = new(1);
     private readonly Dictionary<nint, int> _tabIndexHints = new();
     private readonly ProcessWatcher _processWatcher;
     private int _mainExplorerProcessId;
-    private Timer? _explorerCheckTimer;
+    private readonly DispatcherQueueTimer _explorerCheckTimer;
+    private bool _changingShell;
+    private bool _attachFailed;
 
     private nint _eventObjectShowHookId;
     private WinEventDelegate? _eventObjectShowHookCallback;
@@ -59,7 +62,10 @@ public class ExplorerWatcher : IHook
 
         _processWatcher = new ProcessWatcher("explorer");
         _processWatcher.ProcessTerminated += OnExplorerProcessTerminated;
-        StartExplorerProcessCheck();
+        _explorerCheckTimer = DispatcherQueue.GetForCurrentThread().CreateTimer();
+        _explorerCheckTimer.Interval = TimeSpan.FromSeconds(1);
+        _explorerCheckTimer.Tick += (_, _) => CheckForMainExplorer();
+        _explorerCheckTimer.Start();
     }
 
     public void StartHook()
@@ -387,7 +393,7 @@ public class ExplorerWatcher : IHook
     }
     private void OnWindowShown(nint hWinEventHook, uint eventType, nint hWnd, int idObject, int idChild, uint dwEventThread, uint dWmsEventTime)
     {
-        if (!_isForcingTabs || idObject != 0 || idChild != 0) return;
+        if (_changingShell || _disposed || !_isForcingTabs || idObject != 0 || idChild != 0) return;
         
         // Check if the hWnd was processed by OnShellWindowRegistered
         if (_processedHWnds.TryRemove(hWnd, out _)) return;
@@ -431,7 +437,7 @@ public class ExplorerWatcher : IHook
     }
     private async void OnShellWindowRegistered(int __)
     {
-        if (_disposed) return;
+        if (_disposed || _changingShell) return;
         var cancellationToken = _shellLifetime.Token;
         var showAgain = true;
         nint hWnd = 0;
@@ -504,7 +510,7 @@ public class ExplorerWatcher : IHook
                     cancellationToken.ThrowIfCancellationRequested();
                     if (!IsAtLocation(window, request.Location))
                         throw new InvalidOperationException("The source navigated during tab conversion.");
-                    request.SelectedItems = GetSelectedItems(window);
+                    request.SelectedItems = GetSelectedItems(window, requireSnapshot: true);
                 }
                 var capture = CaptureSelection();
                 var opening = OpenTabNavigateWithSelection(request, _mainWindowHandle, selectionReady: capture);
@@ -549,7 +555,7 @@ public class ExplorerWatcher : IHook
         }
         finally
         {
-            if (showAgain && hWnd != 0)
+            if (showAgain && hWnd != 0 && !cancellationToken.IsCancellationRequested)
             {
                 PreventWindowHiding(hWnd);
                 await Helper.DoUntilNotDefaultAsync(() => Helper.ShowWindow(hWnd, removeCache: false), 1_500, 200);
@@ -569,9 +575,8 @@ public class ExplorerWatcher : IHook
             // Explorer is still tearing down its frame while it calls OnQuit.
             // Do not call its COM interfaces, unadvise sinks, or release its RCW
             // inside that synchronous notification.
-            if (_disposed || windowInfo.IsClosing) return;
+            if (_disposed || _changingShell || windowInfo.IsClosing || !_windowEntryDict.TryGetValue(window, out WindowEntry entry)) return;
             windowInfo.IsClosing = true;
-            _windowEntryDict.TryGetValue(window, out WindowEntry entry);
             var parent = entry.OptionalKey is { } tab ? WinApi.GetParent(tab) : 0;
             var record = new WindowRecord(windowInfo.Location ?? _defaultLocation, parent,
                 windowInfo.SelectedItems, windowInfo.Name ?? "");
@@ -596,6 +601,7 @@ public class ExplorerWatcher : IHook
                     AttachSelectionEvents(window, windowInfo);
                 }
                 catch (COMException) { }
+                catch (InvalidComObjectException) { }
             });
         };
 
@@ -647,7 +653,8 @@ public class ExplorerWatcher : IHook
                         info.SelectedItems?.Length is not > 0) return;
                     await SelectTabByHandle(parent, tab);
                 }
-                catch (COMException) { }
+                catch (OperationCanceledException) { }
+                catch (Exception ex) { ResidentLog.Write($"Selection notification failed: {ex}"); }
                 finally { info.SelectionActivationPending = false; }
             }));
         };
@@ -669,6 +676,7 @@ public class ExplorerWatcher : IHook
                 info.SelectionView.SelectionChanged -= info.OnSelectionChanged;
         }
         catch (COMException) { }
+        catch (InvalidComObjectException) { }
         info.SelectionView = null;
         info.OnSelectionChanged = null;
     }
@@ -677,8 +685,8 @@ public class ExplorerWatcher : IHook
     {
         if (windowInfo.EventsDetached) return;
         windowInfo.EventsDetached = true;
-        windowInfo.InitialViewReady?.Dispose();
-        DetachSelectionEvents(windowInfo);
+        TryUnsubscribe(() => windowInfo.InitialViewReady?.Dispose());
+        TryUnsubscribe(() => DetachSelectionEvents(windowInfo));
         // Unsubscribe
         if (windowInfo.OnQuitHandler != null) TryUnsubscribe(() => window.OnQuit -= windowInfo.OnQuitHandler);
         if (windowInfo.OnNavigateHandler != null) TryUnsubscribe(() => window.NavigateComplete2 -= windowInfo.OnNavigateHandler);
@@ -701,6 +709,7 @@ public class ExplorerWatcher : IHook
         try { unsubscribe(); }
         catch (COMException) { }
         catch (InvalidComObjectException) { }
+        catch (Exception ex) { ResidentLog.Write($"Shell cleanup failed: {ex}"); }
     }
 
     private async Task RestorePreviousWindows()
@@ -765,12 +774,14 @@ public class ExplorerWatcher : IHook
     }
     private async Task<bool> OpenTabNavigateWithSelection(WindowRecord windowToOpen, nint windowHandle = 0, bool isDuplicate = false, bool forceTabReuse = false, Task? selectionReady = null)
     {
-        if (_disposed) return false;
+        if (_disposed || _changingShell) return false;
         if (string.IsNullOrWhiteSpace(windowToOpen.Location)) windowToOpen.Location = _defaultLocation;
         if (!_dispatcher.CheckAccess())
             return await _dispatcher.InvokeAsync(() => OpenTabNavigateWithSelection(windowToOpen, windowHandle, isDuplicate, forceTabReuse, selectionReady)).Task.Unwrap();
 
-        await _toOpenWindowsLock.WaitAsync(_shellLifetime.Token);
+        var lifetime = _shellLifetime.Token;
+        try { await _toOpenWindowsLock.WaitAsync(lifetime); }
+        catch (OperationCanceledException) { return false; }
         try
         {
             if ((_reuseTabs || forceTabReuse) && !isDuplicate && _windowEntryDict.Count > 0)
@@ -780,9 +791,11 @@ public class ExplorerWatcher : IHook
                 {
                     windowHandle = WinApi.GetParent(existingTab);
                     await SelectTabByHandle(windowHandle, existingTab);
+                    lifetime.ThrowIfCancellationRequested();
                     // Present the destination without waiting for a late reveal.
                     WinApi.RestoreWindowToForeground(windowHandle);
                     if (selectionReady != null) await selectionReady;
+                    lifetime.ThrowIfCancellationRequested();
                     var existingWindow = GetWindowByTabHandle(existingTab);
                     if (existingWindow == null || !IsAtLocation(existingWindow, windowToOpen.Location)) return false;
                     if (!SelectItems(existingWindow, windowToOpen.SelectedItems)) return false;
@@ -797,6 +810,7 @@ public class ExplorerWatcher : IHook
             if (mainWindowHWnd == 0)
             {
                 if (selectionReady != null) await selectionReady;
+                lifetime.ThrowIfCancellationRequested();
                 await OpenNewWindowWithSelection(windowToOpen, lockToOpenWindows: false);
                 return true;
             }
@@ -804,11 +818,11 @@ public class ExplorerWatcher : IHook
             var currentTabs = Helper.GetAllExplorerTabs(mainWindowHWnd).ToArray();
             await RequestToOpenNewTab(mainWindowHWnd, lockToOpenWindows: false);
             var newTabHandle = await Helper.ListenForNewExplorerTabAsync(mainWindowHWnd, currentTabs, 2_000);
-            if (newTabHandle == 0) return false;
+            if (newTabHandle == 0 || lifetime.IsCancellationRequested) return false;
             _tabIndexHints[newTabHandle] = currentTabs.Length;
 
-            var window = await Helper.DoUntilNotDefaultAsync(() => GetWindowByTabHandle(newTabHandle), 2_000, 50);
-            if (window == null) return false;
+            var window = await Helper.DoUntilNotDefaultAsync(() => GetWindowByTabHandle(newTabHandle), 2_000, 50, lifetime);
+            if (window == null || lifetime.IsCancellationRequested) return false;
 
             // Subscribe before navigation, and always detach (failure, timeout,
             // Explorer shutdown, or success). Continuations run outside COM callbacks.
@@ -822,8 +836,9 @@ public class ExplorerWatcher : IHook
             if (selectionReady == null && windowToOpen.SelectedItems?.Length is not > 0)
                 return true;
 
-            await ready.WaitAsync(_shellLifetime.Token);
+            await ready.WaitAsync(lifetime);
             if (selectionReady != null) await selectionReady;
+            lifetime.ThrowIfCancellationRequested();
             if (!IsAtLocation(window, windowToOpen.Location)) { Trace.WriteLine($"Unexpected location: {GetLocation(window)} expected {windowToOpen.Location}"); return false; }
             if (!SelectItems(window, windowToOpen.SelectedItems)) return false;
             WinApi.RestoreWindowToForeground(mainWindowHWnd);
@@ -927,19 +942,29 @@ public class ExplorerWatcher : IHook
         if (tabHandle == 0) return null;
         return _windowEntryDict.TryGetValue(tabHandle, out InternetExplorer? foundWindow) ? foundWindow : null;
     }
-    private static string[]? GetSelectedItems(InternetExplorer window)
+    // A notification can outlive its folder view or an item in its selection.
+    // Preserve the source window if a conversion cannot capture a complete snapshot.
+    private static string[]? GetSelectedItems(InternetExplorer window, bool requireSnapshot = false)
     {
-        var selectedItems = (window.Document as ShellFolderView)!.SelectedItems();
-        var count = selectedItems.Count;
-        if (count == 0) return null;
+        if (TryReadSelection((object?)window.Document, out var paths)) return paths;
+        if (requireSnapshot) throw new InvalidOperationException("Explorer's selection changed during capture.");
+        return null;
+    }
 
-        var result = new string[count];
+    internal static bool TryReadSelection(object? document, out string[]? paths)
+    {
+        paths = null;
+        if (document is not ShellFolderView view || view.SelectedItems() is not { } selection) return false;
+        var count = selection.Count;
+        if (count == 0) return true;
+        var snapshot = new string[count];
         for (var i = 0; i < count; i++)
         {
-            result[i] = selectedItems.Item(i).Path;
+            if (selection.Item(i)?.Path is not { Length: > 0 } path) return false;
+            snapshot[i] = path;
         }
-
-        return result;
+        paths = snapshot;
+        return true;
     }
     private static bool SelectItems(InternetExplorer window, string[]? names)
     {
@@ -1011,50 +1036,61 @@ public class ExplorerWatcher : IHook
     private Task RunInStaThread(Action action) => _dispatcher.InvokeAsync(action).Task;
     private Task<T?> RunInStaThread<T>(Func<T?> action) => _dispatcher.InvokeAsync(action).Task;
 
-    private void StartExplorerProcessCheck() => _explorerCheckTimer = new Timer(CheckForMainExplorer, null, 0, 1000);
-    private void CheckForMainExplorer(object? state)
+    private void CheckForMainExplorer()
     {
-        if (_disposed) return;
-        if (!_dispatcher.CheckAccess())
-        {
-            _dispatcher.BeginInvoke(new Action(() => CheckForMainExplorer(state)));
-            return;
-        }
-        var process = Helper.GetMainExplorerProcess();
-        if (process == null) return;
-        
-        _explorerCheckTimer?.Dispose();
-        _explorerCheckTimer = null;
-        
-        lock (_processLock)
-        {
-            if (_mainExplorerProcessId != 0) return;
-            
-            _mainExplorerProcessId = process.Id;
-            InitializeShellObjects();
-            OnShellInitialized?.Invoke();
-        }
+        var taskbar = WinApi.FindWindowEx(0, 0, "Shell_TrayWnd", null);
+        WinApi.GetWindowThreadProcessId(taskbar, out var pid);
+        RefreshShell(pid);
     }
-    private void OnExplorerProcessTerminated(object? s, ProcessEventArgs e)
+
+    internal void RefreshShell(uint pid)
     {
-        if (_disposed) return;
-        if (!_dispatcher.CheckAccess())
+        if (_disposed || _changingShell || pid == _mainExplorerProcessId) return;
+        _changingShell = true;
+        try
         {
-            _dispatcher.BeginInvoke(new Action(() => OnExplorerProcessTerminated(s, e)));
-            return;
-        }
-        // Main explorer.exe process (_shellWindows must be restarted)
-        lock (_processLock)
-        {
-            if (e.ProcessId == _mainExplorerProcessId)
+            if (_mainExplorerProcessId != 0)
             {
+                ResidentLog.Write($"Explorer {_mainExplorerProcessId} disconnected.");
                 _mainExplorerProcessId = 0;
-                DisposeShellObjects();
-                StartExplorerProcessCheck();
+                DisposeShellObjects(persist: true);
+            }
+            if (pid == 0) return;
+            try
+            {
+                InitializeShellObjects();
+            }
+            catch (Exception ex)
+            {
+                if (!_attachFailed) ResidentLog.Write($"Explorer attachment failed, will retry: {ex}");
+                _attachFailed = true;
+                DisposeShellObjects(persist: false);
+                _explorerCheckTimer.Interval = TimeSpan.FromSeconds(5);
                 return;
             }
+            _mainExplorerProcessId = (int)pid;
+            _attachFailed = false;
+            _explorerCheckTimer.Interval = TimeSpan.FromSeconds(1);
+            ResidentLog.Write($"Attached to Explorer {pid}.");
         }
-        
+        finally { _changingShell = false; }
+        OnShellInitialized?.Invoke();
+    }
+
+    private void OnExplorerProcessTerminated(object? s, ProcessEventArgs e)
+    {
+        if (!_dispatcher.CheckAccess())
+        {
+            _dispatcher.BeginInvoke(() => OnExplorerProcessTerminated(s, e));
+            return;
+        }
+        if (_disposed || _changingShell || _mainExplorerProcessId == 0) return;
+        if (e.ProcessId == _mainExplorerProcessId)
+        {
+            CheckForMainExplorer();
+            return;
+        }
+
         // Other explorer.exe processes
         lock (_windowEntryDictLock)
         {
@@ -1105,8 +1141,6 @@ public class ExplorerWatcher : IHook
             });
         if (_isForcingTabs) _taskbarLaunchHook.Start();
         
-        if (SettingsManager.ClosedWindows != null)
-            lock (_closedWindowsLock) _closedWindows.AddRange(SettingsManager.ClosedWindows);
 
         // Hook the global "WindowRegistered" event
         _windowRegisteredHandler = OnShellWindowRegistered;
@@ -1115,6 +1149,8 @@ public class ExplorerWatcher : IHook
         // Hook the global "OBJECT_SHOW" event
         _eventObjectShowHookCallback = OnWindowShown;
         _eventObjectShowHookId = WinApi.SetWinEventHook(WinApi.EVENT_OBJECT_SHOW, WinApi.EVENT_OBJECT_SHOW, 0, _eventObjectShowHookCallback, 0, 0, 0);
+
+        if (_eventObjectShowHookId == 0) throw new InvalidOperationException("Explorer window hook registration failed.");
 
         // Hook the event handlers for already-open windows
         var hasOpen = false;
@@ -1133,31 +1169,32 @@ public class ExplorerWatcher : IHook
             HookWindowEvents(window, windowInfo);
         }
 
+        if (hasOpen) _mainWindowHandle = GetMainWindowHWnd(0);
+        if (SettingsManager.ClosedWindows != null)
+            lock (_closedWindowsLock) _closedWindows.AddRange(SettingsManager.ClosedWindows);
         if (!hasOpen) return;
-        _mainWindowHandle = GetMainWindowHWnd(0);
         lock (_closedWindowsLock)
             foreach (var window in _closedWindows) window.Restore = false;
     }
-    private void DisposeShellObjects()
+    private void DisposeShellObjects(bool persist)
     {
-        _taskbarLaunchHook?.Dispose();
+        TryUnsubscribe(() => _taskbarLaunchHook?.Dispose());
         _taskbarLaunchHook = null;
         _shellLifetime.Cancel();
-        if (!_disposed) _shellLifetime = new CancellationTokenSource();
         foreach (var (_, info) in _windowEntryDict)
-            info.InitialViewReady?.Dispose();
+            TryUnsubscribe(() => info.InitialViewReady?.Dispose());
         // A pending conversion must never leave a hidden native window behind.
         foreach (var handle in Helper.HiddenWindows.Keys.ToArray())
         {
             Helper.ShowWindow(handle, removeCache: true);
             Helper.UpdateWindowLayered(handle, remove: true);
         }
-        PersistWindows();
+        if (persist) TryUnsubscribe(PersistWindows);
 
         // Unhook global event
         if (_windowRegisteredHandler != null)
         {
-            _shellWindows.WindowRegistered -= _windowRegisteredHandler;
+            TryUnsubscribe(() => _shellWindows.WindowRegistered -= _windowRegisteredHandler);
             _windowRegisteredHandler = null;
         }
         if (_eventObjectShowHookCallback != null)
@@ -1175,9 +1212,14 @@ public class ExplorerWatcher : IHook
         _tabIndexHints.Clear();
 
         // Release the ShellWindows COM object
-        Marshal.ReleaseComObject(_shellWindows);
-
-        _shellPathComparer.Dispose();
+        if (_shellWindows != null) TryUnsubscribe(() => Marshal.ReleaseComObject(_shellWindows));
+        _shellWindows = null!;
+        TryUnsubscribe(() => _shellPathComparer?.Dispose());
+        _shellPathComparer = null!;
+        _mainWindowHandle = 0;
+        _processedHWnds.Clear();
+        _shellLifetime.Dispose();
+        if (!_disposed) _shellLifetime = new CancellationTokenSource();
     }
 
     private void PersistWindows()
@@ -1212,9 +1254,8 @@ public class ExplorerWatcher : IHook
     {
         if (_disposed) return;
         _disposed = true;
-        _explorerCheckTimer?.Dispose();
-        _shellLifetime.Cancel();
-        if (_shellWindows != null) DisposeShellObjects();
+        _explorerCheckTimer.Stop();
+        DisposeShellObjects(persist: _mainExplorerProcessId != 0);
         _instanceRunning = false;
         _processWatcher.Dispose();
         GC.SuppressFinalize(this);

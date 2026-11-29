@@ -20,6 +20,10 @@ Windows 11 with native File Explorer tabs is required. The necessary runtimes ar
 
 Open settings from the tray icon or by running the executable again. Closing settings keeps the app running; choose **Exit** from the tray menu to quit.
 
+**Start with Windows** registers the current executable for your Windows account. If you move the portable folder, enable the option again from its new location.
+
+If Explorer restarts, the utility reconnects and restores its tray icon. A separate monitor restarts an unexpectedly terminated resident. After three rapid restarts, automatic recovery stops until you launch the app again. Startup, shell connection, and recovery events are recorded in `%LOCALAPPDATA%/ExplorerTabUtility/resident.log`. The previous 1 MiB log is kept as `resident.log.1`.
+
 The taskbar jump list's **File Explorer** command and identified pinned folders can open tabs directly. File items and unrecognized entries retain normal Windows behavior.
 
 ## Updates and settings

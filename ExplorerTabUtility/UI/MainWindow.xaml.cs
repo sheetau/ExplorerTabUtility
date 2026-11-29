@@ -50,12 +50,23 @@ public sealed partial class MainWindow : Window
         AddPreference("Reuse tabs", "Switch to an existing folder tab when possible.", () => SettingsManager.ReuseTabs, value => SettingsManager.ReuseTabs = value);
         AddPreference("Keyboard shortcuts", "Enable your keyboard shortcuts.", () => SettingsManager.IsKeyboardHookActive, value => SettingsManager.IsKeyboardHookActive = value);
         AddPreference("Mouse shortcuts", "Enable your mouse shortcuts.", () => SettingsManager.IsMouseHookActive, value => SettingsManager.IsMouseHookActive = value);
-        AddPreference("Start with Windows", "Run in the notification area when you sign in.", () => RegistryManager.IsStartupEnabled, value => { if (value != RegistryManager.IsStartupEnabled) RegistryManager.ToggleStartup(); });
+        AddPreference("Start with Windows", "Run in the notification area when you sign in.", () => RegistryManager.IsStartupEnabled, SetStartup);
         AddPreference("Show tray icon", "Open settings and control hooks from the notification area.", () => !SettingsManager.IsTrayIconHidden, value => SettingsManager.IsTrayIconHidden = !value);
         AddPreference("Check for updates", "Notify about new releases at startup and while running.", () => SettingsManager.AutoUpdate, value => SettingsManager.AutoUpdate = value);
         AddPreference("Remember closed tabs", "Keep closed locations between app sessions.", () => SettingsManager.SaveClosedHistory, value => SettingsManager.SaveClosedHistory = value);
         AddPreference("Restore open tabs", "Reopen your previous Explorer locations after a restart.", () => SettingsManager.RestorePreviousWindows, value => SettingsManager.RestorePreviousWindows = value);
         SettingsManager.StaticPropertyChanged += (_, _) => RefreshPreferences();
+    }
+    public void SetStartup(bool enabled)
+    {
+        try { RegistryManager.SetStartup(enabled); }
+        catch (Exception ex)
+        {
+            Helpers.ResidentLog.Write($"Startup registration failed: {ex}");
+            ShowStatus("Could not change startup", ex.Message, InfoBarSeverity.Error);
+            ShowSettings();
+        }
+        RefreshPreferences();
     }
     private void RebuildProfiles()
     {

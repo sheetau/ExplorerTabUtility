@@ -1,76 +1,80 @@
 using System;
 using Microsoft.Win32;
+using System.IO;
+using System.Security;
 using ExplorerTabUtility.Helpers;
 
 namespace ExplorerTabUtility.Managers;
 
 public static class RegistryManager
 {
-    private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string StartupApprovedKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
     private const string ExplorerAdvancedKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
-    private static readonly string? ExecutablePath = Helper.GetExecutablePath();
-    public static bool IsStartupEnabled => IsInStartup() && IsStartupApprovedEnabled();
-
-    public static void ToggleStartup()
+    private static readonly StartupRegistration Startup = new(Registry.CurrentUser, Environment.ProcessPath!);
+    public static bool IsStartupEnabled
     {
-        if (IsStartupEnabled)
-            RemoveFromStartup();
-        else
-            AddToStartup();
+        get
+        {
+            try { return Startup.IsEnabled; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
+            {
+                ResidentLog.Write($"Could not read startup registration: {ex.Message}");
+                return false;
+            }
+        }
     }
 
-    private static bool IsInStartup()
-    {
-        if (string.IsNullOrWhiteSpace(ExecutablePath)) return false;
-
-        // Check if the application exists in the Run registry key and has the correct executable location
-        using var key = OpenCurrentUserKey(RunKeyPath, false);
-        var value = key?.GetValue(Constants.AppName) as string;
-        return string.Equals(value?.Trim('"'), ExecutablePath, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsStartupApprovedEnabled()
-    {
-        using var key = OpenCurrentUserKey(StartupApprovedKeyPath, false);
-        var value = key?.GetValue(Constants.AppName) as byte[];
-        // Check first byte parity (even = enabled, odd = disabled), null and empty also mean enabled.
-        return value == null || value.Length == 0 || value[0] % 2 == 0;
-    }
-
-    private static void AddToStartup()
-    {
-        if (string.IsNullOrWhiteSpace(ExecutablePath)) return;
-
-        // Add to Run registry key
-        using var runKey = OpenCurrentUserKey(RunKeyPath, true);
-        runKey?.SetValue(Constants.AppName, $"\"{ExecutablePath}\"");
-
-        // Create enabled entry in StartupApproved
-        var enabledData = new byte[12];
-        enabledData[0] = 0x02; // Even value for enabled
-
-        using var approvedKey = OpenCurrentUserKey(StartupApprovedKeyPath, true);
-        approvedKey?.SetValue(Constants.AppName, enabledData, RegistryValueKind.Binary);
-    }
-
-    private static void RemoveFromStartup()
-    {
-        // Remove from Run registry key
-        using var runKey = OpenCurrentUserKey(RunKeyPath, true);
-        runKey?.DeleteValue(Constants.AppName, false);
-
-        // Remove from StartupApproved
-        using var approvedKey = OpenCurrentUserKey(StartupApprovedKeyPath, true);
-        approvedKey?.DeleteValue(Constants.AppName, false);
-    }
+    public static void SetStartup(bool enabled) => Startup.SetEnabled(enabled);
 
     public static int GetDefaultExplorerLaunchId()
     {
-        using var key = OpenCurrentUserKey(ExplorerAdvancedKeyPath, false);
+        using var key = Registry.CurrentUser.OpenSubKey(ExplorerAdvancedKeyPath, false);
         if (key == null) return 1;
         return key.GetValue("LaunchTo") as int? ?? 1;
     }
+}
 
-    private static RegistryKey? OpenCurrentUserKey(string name, bool writable) => Registry.CurrentUser.OpenSubKey(name, writable);
+internal sealed class StartupRegistration(RegistryKey root, string executable)
+{
+    private const string Run = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string Approval = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    private string Command => $"\"{executable}\" --startup";
+
+    public bool IsEnabled
+    {
+        get
+        {
+            using var run = root.OpenSubKey(Run);
+            var command = (run?.GetValue(Constants.AppName) as string)?.Trim();
+            if (!string.Equals(command, Command, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(command?.Trim('"'), executable, StringComparison.OrdinalIgnoreCase)) return false;
+            using var approval = root.OpenSubKey(Approval);
+            return !IsDisabled(approval);
+        }
+    }
+
+    private static bool IsDisabled(RegistryKey? approval) =>
+        approval?.GetValue(Constants.AppName) is byte[] { Length: > 0 } state && (state[0] & 1) != 0;
+
+    public void SetEnabled(bool enabled)
+    {
+        if (enabled)
+        {
+            using var run = root.CreateSubKey(Run);
+            run.SetValue(Constants.AppName, Command, RegistryValueKind.String);
+            // A missing approval entry is enabled. Only override a Windows
+            // disable when the user explicitly turns startup back on.
+            using var approval = root.OpenSubKey(Approval);
+            if (IsDisabled(approval))
+            {
+                using var writable = root.OpenSubKey(Approval, true);
+                writable?.DeleteValue(Constants.AppName, false);
+            }
+        }
+        else
+        {
+            using var run = root.OpenSubKey(Run, true);
+            run?.DeleteValue(Constants.AppName, false);
+        }
+        if (IsEnabled != enabled) throw new IOException("Windows did not apply the startup setting.");
+    }
 }

@@ -14,7 +14,8 @@
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
     <ApplicationIcon>Assets/Icon.ico</ApplicationIcon>
-    <Version>3.0.3</Version>
+    <Version>3.0.4</Version>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
     <Title>Explorer Tab Utility</Title>
     <Authors>w4po;sheetau</Authors>
@@ -25,6 +26,7 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.3.9" />
     <PackageReference Include="Microsoft.WindowsAppSDK.InteractiveExperiences" Version="2.1.9" />
+    <InternalsVisibleTo Include="ExplorerTabUtility.IntegrationTests" />
     <PackageReference Include="H.Hooks" Version="1.7.0" />
     <Content Update="Assets/Icon.ico" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

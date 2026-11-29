@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Drawing;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Collections.Generic;
 using ExplorerTabUtility.Helpers;
@@ -16,7 +15,6 @@ public sealed class HookManager : IDisposable
     private readonly Mouse _mouseHook;
     private readonly Keyboard _keyboardHook;
     private readonly ExplorerWatcher _windowHook;
-    private readonly SynchronizationContext _syncContext;
     public event Action? OnVisibilityToggled;
     public event Action? OnWindowHookToggled;
     public event Action? OnReuseTabsToggled;
@@ -27,7 +25,6 @@ public sealed class HookManager : IDisposable
 
     public HookManager(ProfileManager profileManager)
     {
-        _syncContext = SynchronizationContext.Current!;
         _profiles = profileManager;
 
         _windowHook = new ExplorerWatcher();
@@ -74,6 +71,13 @@ public sealed class HookManager : IDisposable
 
     private async void OnHotKeyProfileTriggered(HotKeyEventArgs e)
     {
+        try { await RunHotKey(e); }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { ResidentLog.Write($"Shortcut {e.Profile.Action} failed: {ex}"); }
+    }
+
+    private async Task RunHotKey(HotKeyEventArgs e)
+    {
         switch (e.Profile.Action)
         {
             case HotKeyAction.Open:
@@ -109,19 +113,19 @@ public sealed class HookManager : IDisposable
                 break;
 
             case HotKeyAction.ToggleReuseTabs:
-                _syncContext.Post(_ => OnReuseTabsToggled?.Invoke(), null);
+                await UiDispatcher.Current.InvokeAsync(() => OnReuseTabsToggled?.Invoke());
                 break;
 
             case HotKeyAction.ToggleWinHook:
-                _syncContext.Post(_ => OnWindowHookToggled?.Invoke(), null);
+                await UiDispatcher.Current.InvokeAsync(() => OnWindowHookToggled?.Invoke());
                 break;
 
             case HotKeyAction.ToggleVisibility:
-                _syncContext.Post(_ => OnVisibilityToggled?.Invoke(), null);
+                await UiDispatcher.Current.InvokeAsync(() => OnVisibilityToggled?.Invoke());
                 break;
 
             case HotKeyAction.TabSearch:
-                _syncContext.Post(_ => ShowSearch(), null);
+                await UiDispatcher.Current.InvokeAsync(ShowSearch);
                 break;
 
             case HotKeyAction.SnapRight:

@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using Microsoft.UI.Dispatching;
 using ExplorerTabUtility.Helpers;
 using ExplorerTabUtility.Managers;
 
@@ -19,7 +20,9 @@ public sealed class NativeTrayIcon : IDisposable
     private readonly nint _window;
     private readonly nint _icon;
     private readonly uint _taskbarCreated;
+    private readonly DispatcherQueueTimer _retry;
     private bool _visible;
+    private bool _registered;
     private bool _disposed;
     private bool _menuQueued;
     private bool _menuOpen;
@@ -29,7 +32,7 @@ public sealed class NativeTrayIcon : IDisposable
     {
         _command = command;
         _shutdown = shutdown;
-        _procedure = ProcessMessage;
+        _procedure = WindowCallback;
         var instance = GetModuleHandle(null);
         var cls = new WindowClassData { Instance = instance, Procedure = Marshal.GetFunctionPointerForDelegate(_procedure), ClassName = WindowClass };
         RegisterClass(ref cls);
@@ -37,6 +40,9 @@ public sealed class NativeTrayIcon : IDisposable
         if (_window == 0) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         _icon = LoadImage(0, iconPath, 1, 0, 0, 0x10 | 0x40);
         _taskbarCreated = RegisterWindowMessage("TaskbarCreated");
+        _retry = DispatcherQueue.GetForCurrentThread().CreateTimer();
+        _retry.Interval = TimeSpan.FromSeconds(5);
+        _retry.Tick += (_, _) => RegisterIcon();
         SetVisible(!SettingsManager.IsTrayIconHidden);
     }
 
@@ -62,9 +68,36 @@ public sealed class NativeTrayIcon : IDisposable
         if (_disposed) return;
         if (_visible == visible) return;
         _visible = visible;
+        if (visible) RegisterIcon();
+        else
+        {
+            _retry.Stop();
+            var data = Data();
+            if (_registered) ShellNotifyIcon(2, ref data);
+            _registered = false;
+        }
+    }
+
+    private void RegisterIcon()
+    {
+        if (_disposed || !_visible || _registered) return;
         var data = Data();
-        ShellNotifyIcon(visible ? 0u : 2u, ref data);
-        if (visible) { data.Version = 4; ShellNotifyIcon(4, ref data); }
+        if (ShellNotifyIcon(0, ref data))
+        {
+            data.Version = 4;
+            if (ShellNotifyIcon(4, ref data))
+            {
+                _registered = true;
+                _retry.Stop();
+                return;
+            }
+            ShellNotifyIcon(2, ref data);
+        }
+        if (!_retry.IsRunning)
+        {
+            ResidentLog.Write("Notification area unavailable. Tray registration will retry.");
+            _retry.Start();
+        }
     }
     public void NotifyUpdate(string version)
     {
@@ -76,14 +109,25 @@ public sealed class NativeTrayIcon : IDisposable
         data.InfoFlags = 1 | 0x80;
         ShellNotifyIcon(1, ref data);
     }
+    private nint WindowCallback(nint window, uint message, nuint wParam, nint lParam)
+    {
+        try { return ProcessMessage(window, message, wParam, lParam); }
+        catch (Exception ex)
+        {
+            ResidentLog.Write($"Tray message 0x{message:X} failed: {ex}");
+            return DefWindowProc(window, message, wParam, lParam);
+        }
+    }
     private nint ProcessMessage(nint window, uint message, nuint wParam, nint lParam)
     {
         if (message == 0x11) return 1; // WM_QUERYENDSESSION
         if (message == 0x16 && wParam != 0) { _shutdown(); return 0; } // WM_ENDSESSION
-        if (message == _taskbarCreated && _visible)
+        if (_taskbarCreated != 0 && message == _taskbarCreated && _visible)
         {
-            _visible = false;
-            SetVisible(true);
+            var data = Data();
+            if (_registered) ShellNotifyIcon(2, ref data);
+            _registered = false;
+            RegisterIcon();
             return 0;
         }
         if (message == 0x8002)

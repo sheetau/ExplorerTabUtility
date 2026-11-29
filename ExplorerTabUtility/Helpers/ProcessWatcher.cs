@@ -147,6 +147,7 @@ public class ProcessWatcher : IDisposable
                 }
             }
         }
+        catch (Exception ex) { ResidentLog.Write($"Explorer process scan failed: {ex}"); }
         finally
         {
             Monitor.Exit(_scanLock);

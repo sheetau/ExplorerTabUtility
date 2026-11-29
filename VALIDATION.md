@@ -1,5 +1,21 @@
 # Validation
 
+## Startup and resident recovery (3.0.4)
+
+The Windows Application log recorded two failures of the installed 3.0.3 resident on November 19 and 25, 2026. The November 25 dump contained a `NullReferenceException` in `ExplorerWatcher.GetSelectedItems` called from the dispatched selection-change handler. A folder document, selection collection, or individual item can disappear between the notification and the read. The dump identifies the method, but does not identify which reference was null. The November 19 report had no managed stack. The current user's Run entry was absent when inspected.
+
+- Tested startup registration below a disposable HKCU test key, including a missing Run key, paths with spaces, Windows-disabled entries, explicit re-enabling, a legacy command, a moved executable, and removal. The installed application's Run entry and settings were left untouched.
+- On Windows 11 x64, tested background startup, a duplicate startup request, opening settings, recovery from terminating the resident, and a simulated WM_ENDSESSION on a separate Win32 desktop with an isolated settings directory. That desktop had no Explorer taskbar. Only an explicit settings request showed the settings window there.
+- Verified three consecutive automatic restarts after forced termination, the limit on rapid restarts, and normal exit without relaunch. A recovered resident reattached to the running Explorer process. The native Explorer harness also dropped its shell connection and reacquired it on the next timer tick. All 13 selection, conversion, reuse, and shutdown scenarios passed.
+- Verified the update helper's successful restart and rollback after an intentionally invalid settings resource, both on the isolated desktop. The package checks also passed. The Release solution built for x64 and ARM64. Runtime checks used x64.
+- The tests exercised the registered command and simulated shell disconnection. A full Windows sign-in, a forced crash of the user's desktop shell, and multi-day uptime were outside this run.
+
+The focused checks for registry behavior and unavailable folder views run without displaying windows.
+
+```powershell
+& tests/ExplorerTabUtility.IntegrationTests/bin/Release/net10.0-windows10.0.19041.0/win-x64/ExplorerTabUtility.IntegrationTests.exe --resident
+```
+
 ## Explorer chrome investigation and utility-side hardening (3.0.3)
 
 The user reported tab, address-bar, and toolbar input becoming unresponsive while the file view remained usable. Ctrl+L also failed. Window messages still responded, the utility's managed UI thread was idle, and the sampled Explorer UI wait chains did not report a circular wait. Exiting the utility did not restore an already affected window. The user reproduced the symptom in new windows with the utility stopped as well, and the first candidate did not eliminate repeated native Ctrl+T/Ctrl+W failures. Existing Explorer processes remained running, so this does not isolate the underlying Windows state or prove its origin. This release hardens utility-triggered operations; it does not claim to fix every native Explorer chrome freeze.

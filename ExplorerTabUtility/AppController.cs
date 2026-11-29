@@ -59,7 +59,7 @@ internal sealed class AppController : IDisposable
             case TrayCommand.ReuseTabs: ToggleReuse(); break;
             case TrayCommand.KeyboardHook: SettingsManager.IsKeyboardHookActive = !SettingsManager.IsKeyboardHookActive; break;
             case TrayCommand.MouseHook: SettingsManager.IsMouseHookActive = !SettingsManager.IsMouseHookActive; break;
-            case TrayCommand.Startup: RegistryManager.ToggleStartup(); _window.RefreshPreferences(); break;
+            case TrayCommand.Startup: _window.SetStartup(!RegistryManager.IsStartupEnabled); break;
             case TrayCommand.Updates: _ = CheckUpdates(true); break;
             case TrayCommand.Exit: _exit(); break;
         }

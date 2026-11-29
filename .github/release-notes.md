@@ -4,3 +4,4 @@
 - Notify about new GitHub releases and install them through Update and restart.
 - Keep background folder saves and refreshes from restoring Explorer or switching its tabs unexpectedly.
 - Reduce overlapping Explorer operations and unnecessary tab switches when merging, reusing, duplicating, or detaching tabs.
+- Fix Windows startup registration, restore the tray icon after Explorer restarts, and automatically restart the utility if it crashes.

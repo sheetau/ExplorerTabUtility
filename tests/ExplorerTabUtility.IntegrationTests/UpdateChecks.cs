@@ -87,12 +87,17 @@ internal static class UpdateChecks
         }
         catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
     }
-    private static Process? FindApp(string target)
+    private static Process? FindApp(string target, bool requireWindow = false)
     {
         foreach (var process in Process.GetProcessesByName("ExplorerTabUtility"))
         {
-            try { if (string.Equals(process.MainModule!.FileName, Path.Combine(target, "ExplorerTabUtility.exe"), StringComparison.OrdinalIgnoreCase)) return process; }
+            try
+            {
+                if ((!requireWindow || process.MainWindowHandle != 0) &&
+                    string.Equals(process.MainModule?.FileName, Path.Combine(target, "ExplorerTabUtility.exe"), StringComparison.OrdinalIgnoreCase)) return process;
+            }
             catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode is 299 or 87) { } // Process starting or exiting.
             process.Dispose();
         }
         return null;
@@ -141,8 +146,8 @@ internal static class UpdateChecks
                 await parent.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
                 await Until(() =>
                 {
-                    using var app = FindApp(target);
-                    return app != null && app.Id != parent.Id && app.MainWindowHandle != 0 &&
+                    using var app = FindApp(target, requireWindow: true);
+                    return app != null && app.Id != parent.Id &&
                         File.ReadAllBytes(Path.Combine(target, "ExplorerTabUtility.pri")).SequenceEqual(File.ReadAllBytes(Path.Combine(package, "ExplorerTabUtility.pri")));
                 });
                 Assert(File.ReadAllText(Path.Combine(target, "my-note.txt")) == "keep", "User file changed during restart");

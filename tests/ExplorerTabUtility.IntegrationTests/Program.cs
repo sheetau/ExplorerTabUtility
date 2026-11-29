@@ -46,6 +46,8 @@ internal static partial class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        System.Runtime.CompilerServices.RuntimeHelpers.RunModuleConstructor(typeof(ExplorerWatcher).Module.ModuleHandle);
+        if (args.Contains("--resident")) return ResidentChecks.Run();
         if (args.Contains("--updates")) return UpdateChecks.Run();
         if (args.Length == 2 && args[0] == "--verify-release") return UpdateChecks.VerifyRelease(args[1]).GetAwaiter().GetResult();
         if (args.Length == 2 && args[0] == "--update-lifecycle") return UpdateChecks.Lifecycle(args[1]).GetAwaiter().GetResult();
@@ -132,6 +134,12 @@ internal static partial class Program
         _watcher = new ExplorerWatcher();
         _watcher.OnShellInitialized += () => initialized.TrySetResult(true);
         if (await Task.WhenAny(initialized.Task, Task.Delay(5000)) != initialized.Task) throw new TimeoutException("Shell initialization");
+        // Exercise shell loss/reconnection on the real STA without terminating the desktop.
+        _watcher.RefreshShell(0);
+        var reconnected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _watcher.OnShellInitialized += () => reconnected.TrySetResult(true);
+        await reconnected.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Console.WriteLine("PASS disconnected and reattached to the desktop shell");
         _watcher.SetTargetWindow(_target);
         _watcher.SetReuseTabs(true);
         _watcher.StartHook();
